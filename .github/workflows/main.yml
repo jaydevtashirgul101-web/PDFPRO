@@ -1,0 +1,125 @@
+name: Build PDF PRO AAB
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded Android project ZIP (if needed)
+        shell: bash
+        run: |
+          if ! find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -print -quit | grep -q .; then
+            ZIP_FILE=$(find . -maxdepth 2 -type f -iname '*.zip' -print -quit)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No Android project (settings.gradle[.kts]) or ZIP file found."
+              exit 1
+            fi
+            mkdir -p extracted-project
+            unzip -o "$ZIP_FILE" -d extracted-project
+          fi
+
+      - name: Locate Android project
+        shell: bash
+        run: |
+          SETTINGS_FILE=$(find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -print -quit)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts was not found after extraction."
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "ERROR: app module build.gradle(.kts) was not found in $PROJECT_DIR/app."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project found at: $PROJECT_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Align Java and Kotlin JVM targets to 17
+        shell: bash
+        run: |
+          python3 - "$PROJECT_DIR/app/build.gradle.kts" "$PROJECT_DIR/app/build.gradle" <<'PY'
+          import pathlib, re, sys
+          candidates = [pathlib.Path(p) for p in sys.argv[1:] if pathlib.Path(p).is_file()]
+          if not candidates:
+              raise SystemExit('ERROR: app/build.gradle(.kts) was not found')
+          f = candidates[0]
+          s = f.read_text()
+          kts = f.name.endswith('.kts')
+          if 'compileOptions' not in s:
+              java_block = '''\n    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          ''' if kts else '''\n    compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          '''
+              s = s.replace('android {', 'android {' + java_block, 1)
+          else:
+              if kts:
+                  s = re.sub(r'sourceCompatibility\s*=\s*JavaVersion\.VERSION_\d+', 'sourceCompatibility = JavaVersion.VERSION_17', s)
+                  s = re.sub(r'targetCompatibility\s*=\s*JavaVersion\.VERSION_\d+', 'targetCompatibility = JavaVersion.VERSION_17', s)
+              else:
+                  s = re.sub(r'sourceCompatibility\s+JavaVersion\.VERSION_\d+', 'sourceCompatibility JavaVersion.VERSION_17', s)
+                  s = re.sub(r'targetCompatibility\s+JavaVersion\.VERSION_\d+', 'targetCompatibility JavaVersion.VERSION_17', s)
+          if 'kotlinOptions' not in s:
+              block = '\n    kotlinOptions {\n        jvmTarget = "17"\n    }\n' if kts else "\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n"
+              s = s.replace('android {', 'android {' + block, 1)
+          else:
+              s = re.sub(r'jvmTarget\s*=\s*[\"\'][^\"\']+[\"\']', 'jvmTarget = "17"' if kts else "jvmTarget = '17'", s)
+          f.write_text(s)
+          print(f'Updated JVM targets in {f}')
+          PY
+
+      - name: Create signing config from GitHub Secrets
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "ERROR: Required signing secrets are missing. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$PROJECT_DIR/upload-key.jks"
+          {
+            echo "storeFile=upload-key.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > "$PROJECT_DIR/keystore.properties"
+
+      - name: Build release AAB
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle bundleRelease --no-daemon
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF-PRO-release-AAB
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
